@@ -12,6 +12,7 @@ app.use(
   }),
 );
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 const uri = process.env.MONGODB_URI;
 
@@ -31,6 +32,7 @@ const run = async () => {
     const userCollections = db.collection("user");
     const perfumeCollections = db.collection("perfume");
     const cartCollections = db.collection("cart");
+    const orderCollections = db.collection("order");
 
     app.get("/api/user", async (req, res) => {
       const cursor = userCollections.find();
@@ -545,6 +547,350 @@ const run = async () => {
         res.status(500).send({
           success: false,
           message: "Failed to remove product",
+        });
+      }
+    });
+    // ========================//
+
+    // All Orders Api
+    await orderCollections.createIndex({ orderNumber: 1 }, { unique: true });
+    await orderCollections.createIndex({ userId: 1, createdAt: -1 });
+
+    app.get("/api/order", async (req, res) => {
+      try {
+        const orders = await orderCollections
+          .find({})
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.status(200).send({
+          success: true,
+          count: orders.length,
+          orders,
+        });
+      } catch (error) {
+        console.error("Get Orders Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to fetch orders.",
+        });
+      }
+    });
+
+    const DELIVERY_CHARGE = 0; // Configure your delivery charge later
+
+    app.post("/api/order", async (req, res) => {
+      try {
+        const { customer, shippingAddress } = req.body ?? {};
+
+        // Temporary user ID until guest identification is implemented
+        const userId = TEST_USER_ID;
+
+        // --- Type-safe validation (trim first, then check non-empty) ---
+        if (
+          !customer ||
+          typeof customer !== "object" ||
+          Array.isArray(customer) ||
+          !shippingAddress ||
+          typeof shippingAddress !== "object" ||
+          Array.isArray(shippingAddress)
+        ) {
+          return res.status(400).send({
+            success: false,
+            message: "Please provide all required customer information.",
+          });
+        }
+
+        const name =
+          typeof customer.name === "string" ? customer.name.trim() : "";
+        const phone =
+          typeof customer.phone === "string" ? customer.phone.trim() : "";
+        const address =
+          typeof shippingAddress.address === "string"
+            ? shippingAddress.address.trim()
+            : "";
+        const city =
+          typeof shippingAddress.city === "string"
+            ? shippingAddress.city.trim()
+            : "";
+
+        if (!name || !phone || !address || !city) {
+          return res.status(400).send({
+            success: false,
+            message: "Please provide all required customer information.",
+          });
+        }
+
+        // Optional fields: only trim strings, ignore anything else
+        const str = (v) => (typeof v === "string" ? v.trim() : "");
+
+        // Get cart from MongoDB
+        const cart = await cartCollections.findOne({ userId });
+
+        if (!cart || !Array.isArray(cart.items) || cart.items.length === 0) {
+          return res.status(400).send({
+            success: false,
+            message: "Your cart is empty.",
+          });
+        }
+
+        // Aggregate quantity per product (don't trust duplicate lines / raw cart data)
+        const qtyByProduct = new Map();
+        for (const item of cart.items) {
+          const productId = String(item?.productId ?? "");
+          const quantity = Number(item?.quantity);
+
+          if (!ObjectId.isValid(productId)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid product ID in cart.",
+            });
+          }
+          if (!Number.isInteger(quantity) || quantity < 1) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid product quantity.",
+            });
+          }
+
+          qtyByProduct.set(
+            productId,
+            (qtyByProduct.get(productId) ?? 0) + quantity,
+          );
+        }
+
+        const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+        // Build order items from real product data + reserve stock atomically
+        const orderItems = [];
+        const reserved = []; // for compensating rollback
+
+        const rollbackStock = async () => {
+          for (const r of reserved) {
+            try {
+              await perfumeCollections.updateOne(
+                { _id: r._id },
+                { $inc: { stock: r.quantity } },
+              );
+            } catch (e) {
+              console.error("Stock rollback failed:", e);
+            }
+          }
+        };
+
+        try {
+          for (const [productId, quantity] of qtyByProduct) {
+            const _id = new ObjectId(productId);
+
+            const product = await perfumeCollections.findOne({ _id });
+
+            if (!product) {
+              const err = new Error(`${productId} was not found.`);
+              err.status = 404;
+              throw err;
+            }
+
+            const price = Number(product.price);
+            if (!Number.isFinite(price) || price <= 0) {
+              const err = new Error("Invalid product price.");
+              err.status = 400;
+              throw err;
+            }
+
+            // Atomic stock reservation when stock is configured as a number
+            if (Number.isFinite(Number(product.stock))) {
+              const reservedProduct = await perfumeCollections.findOneAndUpdate(
+                { _id, stock: { $gte: quantity } },
+                { $inc: { stock: -quantity } },
+                { returnDocument: "before" },
+              );
+
+              if (!reservedProduct) {
+                const err = new Error(
+                  `${product.name} does not have enough stock.`,
+                );
+                err.status = 400;
+                throw err;
+              }
+
+              reserved.push({ _id, quantity });
+            }
+
+            orderItems.push({
+              productId: product._id,
+              name: product.name,
+              image: product.image,
+              price,
+              quantity,
+              subtotal: round2(price * quantity),
+            });
+          }
+        } catch (err) {
+          await rollbackStock(); // release reserved stock
+          throw err;
+        }
+
+        // Calculate order total (rounded to 2dp)
+        const subtotal = round2(orderItems.reduce((t, i) => t + i.subtotal, 0));
+        const total = round2(subtotal + DELIVERY_CHARGE);
+
+        const orderBase = {
+          userId,
+          customer: {
+            name,
+            phone,
+            email: str(customer.email),
+          },
+          shippingAddress: {
+            address,
+            area: str(shippingAddress.area),
+            city,
+            postalCode: str(shippingAddress.postalCode),
+          },
+          items: orderItems,
+          subtotal,
+          deliveryCharge: DELIVERY_CHARGE,
+          total,
+          paymentMethod: "Cash on Delivery",
+          paymentStatus: "Unpaid",
+          orderStatus: "Pending",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+
+        // Generate order number + retry on the unique-index collision
+        let result = null;
+        let orderNumber = null;
+        const MAX_ATTEMPTS = 5;
+
+        try {
+          for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            orderNumber = `NOO-${Date.now()}-${Math.floor(
+              1000 + Math.random() * 9000,
+            )}`;
+            try {
+              result = await orderCollections.insertOne({
+                ...orderBase,
+                orderNumber,
+              }); // correct collection
+              break;
+            } catch (err) {
+              if (err.code === 11000 && attempt < MAX_ATTEMPTS - 1) continue;
+              throw err;
+            }
+          }
+        } catch (err) {
+          await rollbackStock(); // order failed -> release reserved stock
+          throw err;
+        }
+
+        // Clear cart safely (empty items; don't delete doc; don't touch other data)
+        try {
+          await cartCollections.updateOne(
+            { userId },
+            { $set: { items: [], updatedAt: new Date() } },
+          );
+        } catch (err) {
+          // best-effort compensation without a transaction
+          console.error("Cart clear failed, rolling back order:", err);
+          try {
+            await orderCollections.deleteOne({ _id: result.insertedId });
+          } catch (e) {
+            console.error("Order rollback failed:", e);
+          }
+          await rollbackStock();
+          throw err;
+        }
+
+        return res.status(201).send({
+          success: true,
+          message: "Your order has been placed successfully.",
+          orderId: result.insertedId,
+          orderNumber,
+          total,
+        });
+      } catch (error) {
+        console.error("Order creation error:", error); // log server-side
+
+        const status = Number.isInteger(error.status) ? error.status : 500;
+        return res.status(status).send({
+          success: false,
+          // don't leak internals on 500
+          message: status === 500 ? "Failed to place order." : error.message,
+        });
+      }
+    });
+
+    app.patch("/api/order/:id", async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { orderStatus } = req.body;
+
+        const allowedStatuses = [
+          "Pending",
+          "Confirmed",
+          "Processing",
+          "Shipped",
+          "Delivered",
+          "Cancelled",
+        ];
+
+        // Validate MongoDB ID
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid order ID.",
+          });
+        }
+
+        // Validate order status
+        if (!allowedStatuses.includes(orderStatus)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid order status.",
+          });
+        }
+
+        // Check if order exists
+        const existingOrder = await orderCollections.findOne({
+          _id: new ObjectId(id),
+        });
+
+        if (!existingOrder) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found.",
+          });
+        }
+
+        // Update order status
+        await orderCollections.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              orderStatus,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        // Get updated order
+        const updatedOrder = await orderCollections.findOne({
+          _id: new ObjectId(id),
+        });
+
+        res.status(200).send({
+          success: true,
+          message: "Order status updated successfully.",
+          order: updatedOrder,
+        });
+      } catch (error) {
+        console.error("Update Order Status Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to update order status.",
         });
       }
     });
