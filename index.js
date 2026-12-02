@@ -5,6 +5,7 @@ const cors = require("cors");
 const { MongoClient, ServerApiVersion } = require("mongodb");
 const port = process.env.PORT;
 const { ObjectId } = require("mongodb");
+const { createRemoteJWKSet, jwtVerify } = require("jose-cjs");
 app.use(
   cors({
     origin: process.env.URL,
@@ -23,6 +24,26 @@ const client = new MongoClient(uri, {
     deprecationsErrors: true,
   },
 });
+
+const JWKS = createRemoteJWKSet(new URL(`${process.env.URL}/api/auth/jwks`));
+
+const verifyToken = async (req, res, next) => {
+  const authHeader = req?.headers.authorization;
+  if (!authHeader) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+  const token = authHeader.split(" ")[1];
+  if (!token) {
+    return res.status(401).json({ message: "Unauthorized" });
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS);
+    next();
+  } catch {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+};
 
 const run = async () => {
   try {
@@ -318,7 +339,7 @@ const run = async () => {
 
     // All Carts Api
     const TEST_USER_ID = "noore-test-user";
-    app.get("/api/cart", async (req, res) => {
+    app.get("/api/cart", verifyToken, async (req, res) => {
       try {
         const userId = TEST_USER_ID;
 
