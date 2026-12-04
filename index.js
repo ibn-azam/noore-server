@@ -39,6 +39,11 @@ const verifyToken = async (req, res, next) => {
 
   try {
     const { payload } = await jwtVerify(token, JWKS);
+    req.user = {
+      id: payload.sub,
+      email: payload.email,
+      role: payload.role,
+    };
     next();
   } catch {
     return res.status(403).json({ message: "Forbidden" });
@@ -338,10 +343,10 @@ const run = async () => {
     // =================//
 
     // All Carts Api
-    const TEST_USER_ID = "noore-test-user";
+
     app.get("/api/cart", verifyToken, async (req, res) => {
       try {
-        const userId = TEST_USER_ID;
+        const userId = req.user.id;
 
         const cart = await cartCollections.findOne({ userId });
 
@@ -389,9 +394,9 @@ const run = async () => {
       }
     });
 
-    app.post("/api/cart", async (req, res) => {
+    app.post("/api/cart", verifyToken, async (req, res) => {
       try {
-        const userId = TEST_USER_ID;
+        const userId = req.user.id;
         const { productId } = req.body;
 
         if (!ObjectId.isValid(productId)) {
@@ -468,9 +473,9 @@ const run = async () => {
       }
     });
 
-    app.patch("/api/cart/:productId", async (req, res) => {
+    app.patch("/api/cart/:productId", verifyToken, async (req, res) => {
       try {
-        const userId = TEST_USER_ID;
+        const userId = req.user.id;
         const { productId } = req.params;
         const { quantity } = req.body;
 
@@ -531,9 +536,9 @@ const run = async () => {
       }
     });
 
-    app.delete("/api/cart/:productId", async (req, res) => {
+    app.delete("/api/cart/:productId", verifyToken, async (req, res) => {
       try {
-        const userId = TEST_USER_ID;
+        const userId = req.user.id;
         const { productId } = req.params;
 
         if (!ObjectId.isValid(productId)) {
@@ -577,10 +582,15 @@ const run = async () => {
     await orderCollections.createIndex({ orderNumber: 1 }, { unique: true });
     await orderCollections.createIndex({ userId: 1, createdAt: -1 });
 
-    app.get("/api/order", async (req, res) => {
+    app.get("/api/order", verifyToken, async (req, res) => {
       try {
+        const userId = req.user.id;
+        const role = req.user.role?.toLowerCase();
+        // Admin sees all orders; other users see only their orders
+        const filter = role === "admin" ? {} : { userId: userId };
+
         const orders = await orderCollections
-          .find({})
+          .find(filter)
           .sort({ createdAt: -1 })
           .toArray();
 
@@ -590,7 +600,7 @@ const run = async () => {
           orders,
         });
       } catch (error) {
-        console.error("Get Orders Error:", error);
+        console.error("Orders Fetch Error:", error);
 
         res.status(500).send({
           success: false,
@@ -601,12 +611,17 @@ const run = async () => {
 
     const DELIVERY_CHARGE = 0; // Configure your delivery charge later
 
-    app.post("/api/order", async (req, res) => {
+    app.post("/api/order", verifyToken, async (req, res) => {
       try {
-        const { customer, shippingAddress } = req.body ?? {};
+        const userId = req.user?.id;
 
-        // Temporary user ID until guest identification is implemented
-        const userId = TEST_USER_ID;
+        if (!userId) {
+          return res.status(401).send({
+            success: false,
+            message: "User authentication required.",
+          });
+        }
+        const { customer, shippingAddress } = req.body ?? {};
 
         // --- Type-safe validation (trim first, then check non-empty) ---
         if (
@@ -843,21 +858,11 @@ const run = async () => {
       }
     });
 
-    app.patch("/api/order/:id", async (req, res) => {
+    app.patch("/api/order/:id", verifyToken, async (req, res) => {
       try {
         const { id } = req.params;
-        const { orderStatus } = req.body;
+        const { orderStatus, customer, shippingAddress } = req.body;
 
-        const allowedStatuses = [
-          "Pending",
-          "Confirmed",
-          "Processing",
-          "Shipped",
-          "Delivered",
-          "Cancelled",
-        ];
-
-        // Validate MongoDB ID
         if (!ObjectId.isValid(id)) {
           return res.status(400).send({
             success: false,
@@ -865,15 +870,6 @@ const run = async () => {
           });
         }
 
-        // Validate order status
-        if (!allowedStatuses.includes(orderStatus)) {
-          return res.status(400).send({
-            success: false,
-            message: "Invalid order status.",
-          });
-        }
-
-        // Check if order exists
         const existingOrder = await orderCollections.findOne({
           _id: new ObjectId(id),
         });
@@ -885,33 +881,135 @@ const run = async () => {
           });
         }
 
-        // Update order status
+        const isAdmin = req.user.role === "admin";
+        const isOwner = existingOrder.userId === req.user.id;
+
+        if (!isAdmin && !isOwner) {
+          return res.status(403).send({
+            success: false,
+            message: "You are not authorized to update this order.",
+          });
+        }
+
+        const updateData = {};
+
+        // Admin can update order status
+        if (orderStatus !== undefined) {
+          if (!isAdmin) {
+            return res.status(403).send({
+              success: false,
+              message: "Only admins can update order status.",
+            });
+          }
+
+          const allowedStatuses = [
+            "Pending",
+            "Confirmed",
+            "Processing",
+            "Shipped",
+            "Delivered",
+            "Cancelled",
+          ];
+
+          if (!allowedStatuses.includes(orderStatus)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid order status.",
+            });
+          }
+
+          updateData.orderStatus = orderStatus;
+        }
+
+        // Customer information and shipping address updates
+        if (customer !== undefined || shippingAddress !== undefined) {
+          // Customers can only edit pending orders
+          if (!isAdmin && existingOrder.orderStatus !== "Pending") {
+            return res.status(400).send({
+              success: false,
+              message: "Only pending orders can be edited.",
+            });
+          }
+
+          if (customer !== undefined) {
+            if (
+              !customer ||
+              typeof customer.name !== "string" ||
+              typeof customer.phone !== "string" ||
+              !customer.name.trim() ||
+              !customer.phone.trim()
+            ) {
+              return res.status(400).send({
+                success: false,
+                message: "Invalid customer information.",
+              });
+            }
+
+            updateData.customer = {
+              ...existingOrder.customer,
+              name: customer.name.trim(),
+              phone: customer.phone.trim(),
+            };
+          }
+
+          if (shippingAddress !== undefined) {
+            if (
+              !shippingAddress ||
+              typeof shippingAddress !== "object" ||
+              Array.isArray(shippingAddress) ||
+              typeof shippingAddress.address !== "string" ||
+              typeof shippingAddress.area !== "string" ||
+              typeof shippingAddress.city !== "string" ||
+              typeof shippingAddress.postalCode !== "string" ||
+              !shippingAddress.address.trim() ||
+              !shippingAddress.area.trim() ||
+              !shippingAddress.city.trim() ||
+              !shippingAddress.postalCode.trim()
+            ) {
+              return res.status(400).send({
+                success: false,
+                message: "Invalid shipping address.",
+              });
+            }
+
+            updateData.shippingAddress = {
+              address: shippingAddress.address.trim(),
+              area: shippingAddress.area.trim(),
+              city: shippingAddress.city.trim(),
+              postalCode: shippingAddress.postalCode.trim(),
+            };
+          }
+        }
+
+        if (Object.keys(updateData).length === 0) {
+          return res.status(400).send({
+            success: false,
+            message: "No valid fields provided.",
+          });
+        }
+
+        updateData.updatedAt = new Date();
+
         await orderCollections.updateOne(
           { _id: new ObjectId(id) },
-          {
-            $set: {
-              orderStatus,
-              updatedAt: new Date(),
-            },
-          },
+          { $set: updateData },
         );
 
-        // Get updated order
         const updatedOrder = await orderCollections.findOne({
           _id: new ObjectId(id),
         });
 
-        res.status(200).send({
+        return res.status(200).send({
           success: true,
-          message: "Order status updated successfully.",
+          message: "Order updated successfully.",
           order: updatedOrder,
         });
       } catch (error) {
-        console.error("Update Order Status Error:", error);
+        console.error("Update Order Error:", error);
 
-        res.status(500).send({
+        return res.status(500).send({
           success: false,
-          message: "Failed to update order status.",
+          message: "Failed to update order.",
         });
       }
     });
