@@ -60,10 +60,48 @@ const run = async () => {
     const cartCollections = db.collection("cart");
     const orderCollections = db.collection("order");
 
-    app.get("/api/user", async (req, res) => {
-      const cursor = userCollections.find();
-      const result = await cursor.toArray();
-      res.send(result);
+    // GET all users (Admin only)
+    app.get("/api/users", verifyToken, async (req, res) => {
+      try {
+        // Only admin can access this route
+        if (req.user.role !== "admin") {
+          return res.status(403).json({
+            success: false,
+            message: "Access denied. Admin only.",
+          });
+        }
+
+        const users = await userCollections
+          .find(
+            {},
+            {
+              projection: {
+                _id: 1,
+                name: 1,
+                email: 1,
+                role: 1,
+                image: 1,
+                emailVerified: 1,
+                createdAt: 1,
+              },
+            },
+          )
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.status(200).json({
+          success: true,
+          count: users.length,
+          users,
+        });
+      } catch (error) {
+        console.error("Fetch Users Error:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Failed to fetch users.",
+        });
+      }
     });
 
     //All Products Api
