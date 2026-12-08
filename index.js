@@ -104,6 +104,176 @@ const run = async () => {
       }
     });
 
+    //All Users Api(users)
+    // GET logged-in user's profile
+app.get("/api/profile", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+
+    if (!ObjectId.isValid(userId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID.",
+      });
+    }
+
+    const user = await userCollections.findOne(
+      { _id: new ObjectId(userId) },
+      {
+        projection: {
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          emailVerified: 1,
+          createdAt: 1,
+        },
+      }
+    );
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found.",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      user,
+    });
+  } catch (error) {
+    console.error("Fetch Profile Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch profile.",
+    });
+  }
+});
+
+// UPDATE logged-in user's profile
+app.patch("/api/profile", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { name } = req.body;
+
+    if (!ObjectId.isValid(userId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID.",
+      });
+    }
+
+    if (typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter your full name.",
+      });
+    }
+
+    const updatedUser = await userCollections.findOneAndUpdate(
+      { _id: new ObjectId(userId) },
+      {
+        $set: {
+          name: name.trim(),
+          updatedAt: new Date(),
+        },
+      },
+      {
+        returnDocument: "after",
+        projection: {
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          emailVerified: 1,
+          createdAt: 1,
+        },
+      }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found.",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Profile updated successfully.",
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Update Profile Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to update profile.",
+    });
+  }
+});
+
+app.patch("/api/profile", verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { name } = req.body;
+
+    if (!ObjectId.isValid(userId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    if (!name || typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Full name is required",
+      });
+    }
+
+    const updatedUser = await userCollections.findOneAndUpdate(
+      { _id: new ObjectId(userId) },
+      {
+        $set: {
+          name: name.trim(),
+          updatedAt: new Date(),
+        },
+      },
+      {
+        returnDocument: "after",
+        projection: {
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          emailVerified: 1,
+          createdAt: 1,
+        },
+      }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Profile updated successfully",
+      user: updatedUser,
+    });
+  } catch (error) {
+    console.error("Update Profile Error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Failed to update profile",
+    });
+  }
+});
     //All Products Api
 
     app.get("/api/perfume", async (req, res) => {
