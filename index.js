@@ -60,7 +60,7 @@ const run = async () => {
     const cartCollections = db.collection("cart");
     const orderCollections = db.collection("order");
     const wishlistCollections = db.collection("wishlist");
-
+    const reviewCollections = db.collection("review");
     // GET all users (Admin only)
     app.get("/api/users", verifyToken, async (req, res) => {
       try {
@@ -1377,6 +1377,336 @@ const run = async () => {
         res.status(500).send({
           success: false,
           message: "Failed to remove product from wishlist.",
+        });
+      }
+    });
+
+    // All review Api
+
+    await reviewCollections.createIndex(
+      { userId: 1, productId: 1 },
+      { unique: true },
+    );
+
+    // Only Admin Can Access
+
+    app.get("/api/admin/reviews", verifyToken, async (req, res) => {
+      try {
+        // Only admin can access
+        if (req.user.role !== "admin") {
+          return res.status(403).json({
+            success: false,
+            message: "Access denied",
+          });
+        }
+
+        const reviews = await reviewCollections
+          .aggregate([
+            {
+              $sort: { createdAt: -1 },
+            },
+            {
+              $lookup: {
+                from: "perfume",
+                localField: "productId",
+                foreignField: "_id",
+                as: "product",
+              },
+            },
+            {
+              $unwind: {
+                path: "$product",
+                preserveNullAndEmptyArrays: true,
+              },
+            },
+            {
+              $project: {
+                userId: 1,
+                userName: 1,
+                userImage: 1,
+                productId: 1,
+                rating: 1,
+                comment: 1,
+                verifiedPurchase: 1,
+                createdAt: 1,
+                updatedAt: 1,
+                productName: "$product.name",
+                productImage: "$product.image",
+              },
+            },
+          ])
+          .toArray();
+
+        return res.status(200).json({
+          success: true,
+          count: reviews.length,
+          reviews,
+        });
+      } catch (error) {
+        console.error("Admin Reviews Error:", error);
+
+        return res.status(500).json({
+          success: false,
+          message: "Failed to fetch reviews",
+        });
+      }
+    });
+
+    app.get("/api/reviews/:productId", async (req, res) => {
+      try {
+        const { productId } = req.params;
+
+        if (!ObjectId.isValid(productId)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid product ID",
+          });
+        }
+
+        const reviews = await reviewCollections
+          .find({ productId: new ObjectId(productId) })
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        const summary = await reviewCollections
+          .aggregate([
+            { $match: { productId: new ObjectId(productId) } },
+            {
+              $group: {
+                _id: null,
+                averageRating: { $avg: "$rating" },
+                totalReviews: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray();
+
+        res.status(200).json({
+          success: true,
+          reviews,
+          averageRating: summary[0]?.averageRating || 0,
+          totalReviews: summary[0]?.totalReviews || 0,
+        });
+      } catch (error) {
+        console.error("Get Reviews Error:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Failed to fetch reviews",
+        });
+      }
+    });
+
+    app.post("/api/reviews/:productId", verifyToken, async (req, res) => {
+      try {
+        const { productId } = req.params;
+        const { rating, comment } = req.body;
+        const userId = req.user.id;
+
+        // Validate product ID
+        if (!ObjectId.isValid(productId)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid product ID",
+          });
+        }
+
+        // Validate rating
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+          return res.status(400).json({
+            success: false,
+            message: "Rating must be between 1 and 5",
+          });
+        }
+
+        // Validate comment
+        if (
+          typeof comment !== "string" ||
+          !comment.trim() ||
+          comment.trim().length > 1000
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Review must contain 1–1000 characters",
+          });
+        }
+
+        // Check whether product exists
+        const product = await perfumeCollections.findOne({
+          _id: new ObjectId(productId),
+        });
+
+        if (!product) {
+          return res.status(404).json({
+            success: false,
+            message: "Product not found",
+          });
+        }
+
+        // Check whether user has received this product
+        const deliveredOrder = await orderCollections.findOne({
+          userId,
+          orderStatus: "Delivered",
+          "items.productId": {
+            $in: [productId, new ObjectId(productId)],
+          },
+        });
+
+        if (!deliveredOrder) {
+          return res.status(403).json({
+            success: false,
+            message: "You can only review products you have received.",
+          });
+        }
+
+        // Get user information
+        const user = await userCollections.findOne({
+          _id: new ObjectId(userId),
+        });
+
+        if (!user) {
+          return res.status(404).json({
+            success: false,
+            message: "User not found",
+          });
+        }
+
+        // Create review
+        const newReview = {
+          userId,
+          productId: new ObjectId(productId),
+          userName: user.name || "Customer",
+          userImage: user.image || "",
+          rating,
+          comment: comment.trim(),
+          verifiedPurchase: true,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+
+        await reviewCollections.insertOne(newReview);
+
+        return res.status(201).json({
+          success: true,
+          message: "Review submitted successfully",
+          review: newReview,
+        });
+      } catch (error) {
+        if (error.code === 11000) {
+          return res.status(409).json({
+            success: false,
+            message: "You have already reviewed this product",
+          });
+        }
+
+        console.error("Create Review Error:", error);
+
+        return res.status(500).json({
+          success: false,
+          message: "Failed to submit review",
+        });
+      }
+    });
+
+    app.patch("/api/reviews/:reviewId", verifyToken, async (req, res) => {
+      try {
+        const { reviewId } = req.params;
+        const { rating, comment } = req.body;
+
+        if (!ObjectId.isValid(reviewId)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid review ID",
+          });
+        }
+
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+          return res.status(400).json({
+            success: false,
+            message: "Rating must be between 1 and 5",
+          });
+        }
+
+        if (
+          typeof comment !== "string" ||
+          !comment.trim() ||
+          comment.trim().length > 1000
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Review must contain 1–1000 characters",
+          });
+        }
+
+        const filter = {
+          _id: new ObjectId(reviewId),
+          ...(req.user.role === "admin" ? {} : { userId: req.user.id }),
+        };
+
+        const result = await reviewCollections.updateOne(filter, {
+          $set: {
+            rating,
+            comment: comment.trim(),
+            updatedAt: new Date(),
+          },
+        });
+
+        if (result.matchedCount === 0) {
+          return res.status(404).json({
+            success: false,
+            message: "Review not found or unauthorized",
+          });
+        }
+
+        res.status(200).json({
+          success: true,
+          message: "Review updated successfully",
+        });
+      } catch (error) {
+        console.error("Update Review Error:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Failed to update review",
+        });
+      }
+    });
+
+    app.delete("/api/reviews/:reviewId", verifyToken, async (req, res) => {
+      try {
+        const { reviewId } = req.params;
+
+        if (!ObjectId.isValid(reviewId)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid review ID",
+          });
+        }
+
+        const filter = {
+          _id: new ObjectId(reviewId),
+          ...(req.user.role === "admin" ? {} : { userId: req.user.id }),
+        };
+
+        const result = await reviewCollections.deleteOne(filter);
+
+        if (result.deletedCount === 0) {
+          return res.status(404).json({
+            success: false,
+            message: "Review not found or unauthorized",
+          });
+        }
+
+        res.status(200).json({
+          success: true,
+          message: "Review deleted successfully",
+        });
+      } catch (error) {
+        console.error("Delete Review Error:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Failed to delete review",
         });
       }
     });
