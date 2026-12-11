@@ -52,7 +52,11 @@ const verifyToken = async (req, res, next) => {
 
 const run = async () => {
   try {
-    await client.connect();
+    client
+      .connect(() => {
+        console.log("Connecting To MONGODB");
+      })
+      .catch(console.dir);
 
     const db = client.db("noore");
     const userCollections = db.collection("user");
@@ -1711,10 +1715,10 @@ const run = async () => {
       }
     });
 
-    await client.db("admin").command({ ping: 1 });
-    console.log(
-      "Pinged your deployment.You successfully connected to MongoDB!",
-    );
+    // await client.db("admin").command({ ping: 1 });
+    // console.log(
+    //   "Pinged your deployment.You successfully connected to MongoDB!",
+    // );
   } finally {
     // await client.close();
   }
